@@ -31,6 +31,13 @@ if [[ ! "$ADMIN_ID" =~ ^[0-9]+$ || ! "$ADMIN_ID" =~ [1-9] ]]; then
   exit 1
 fi
 
+read -rp "Enter the bot command prefix (default: !): " BOT_PREFIX
+BOT_PREFIX="${BOT_PREFIX:-!}"
+if [[ ! "$BOT_PREFIX" =~ ^[a-zA-Z0-9!?._-]{1,16}$ ]]; then
+  echo "Use 1-16 letters, numbers, or these symbols: ! ? . _ -" >&2
+  exit 1
+fi
+
 echo "[1/5] Installing system dependencies..."
 apt-get update
 apt-get install -y --no-install-recommends \
@@ -84,7 +91,8 @@ docker build -f "$APP_DIR/Dockerfile.systemd" -t ubuntu-systemd:24.04 "$APP_DIR"
 
 echo "[5/5] Configuring and starting bot.service..."
 umask 077
-printf 'DISCORD_TOKEN=%s\nADMIN_ID=%s\n' "$DISCORD_TOKEN" "$ADMIN_ID" > "$ENV_FILE"
+printf 'DISCORD_TOKEN=%s\nADMIN_ID=%s\nBOT_PREFIX=%s\n' \
+  "$DISCORD_TOKEN" "$ADMIN_ID" "$BOT_PREFIX" > "$ENV_FILE"
 chmod 0600 "$ENV_FILE"
 
 cat > "$SERVICE_FILE" <<'SERVICE'

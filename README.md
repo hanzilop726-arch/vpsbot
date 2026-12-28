@@ -12,13 +12,15 @@ A Discord bot for provisioning and managing Ubuntu 24.04 VPS containers with Doc
    sudo bash install.sh
    ```
 
-4. Enter the bot token and the numeric Discord user ID that will be the sole bot administrator.
+4. Enter the bot token, the numeric Discord user ID that will be the sole bot administrator, and a command prefix. Leave the prefix blank to use `!`; custom prefixes may be 1-16 letters, numbers, or `! ? . _ -`.
 
 The installer builds the `ubuntu-systemd:24.04` image, creates `/opt/docker-vps-bot/venv`, stores configuration in `/etc/default/bot`, and enables the `bot.service` systemd service. Existing VPS database records are preserved when reinstalling the bot.
 
 The bot needs access to Docker and runs as root so it can manage privileged VPS containers. Only the configured admin user can create, resize, or delete VPS instances; VPS owners can manage their own instances. Discord server administrator permissions and role names do not grant bot administrator access.
 
 ## Commands
+
+Examples below use the default `!` prefix. Replace it with the prefix entered during installation.
 
 | Command | Description |
 | --- | --- |
@@ -40,7 +42,9 @@ The bot needs access to Docker and runs as root so it can manage privileged VPS 
 
 The management panel provides start, stop, restart, reinstall, and SSHX actions. Reinstall requires a second confirmation and permanently erases files in that VPS.
 
-Security monitoring is enabled by default for configured VM, RDP, and LLM process signatures. The admin panel can toggle those rules and enable the optional cryptocurrency-miner and port-scanner signatures. A matching process automatically stops and security-suspends the VPS while preserving its data and database record. It cannot be started, restarted, or reinstalled by anyone until the admin runs `!vps_unsuspend <name>`; unsuspending does not start it. Detection is best-effort process-name matching, not a classifier for all illegal activity; names can be spoofed or falsely matched, and sub-second detection is not guaranteed. Run `!setsecurity` in the desired server text channel to receive security events.
+When online, the bot rotates its Discord **Watching** activity every 30 seconds with VPS-related messages and command hints.
+
+Security monitoring is enabled by default for configured VM, RDP, and LLM process signatures. In `!security`, **Security: ON** enables monitoring, and a rule marked **ON** means matching activity is blocked; **OFF** means that rule allows it. The admin panel can enable the optional cryptocurrency-miner and port-scanner signatures. A matching process automatically stops and security-suspends the VPS while preserving its data and database record. It cannot be started, restarted, or reinstalled by anyone until the admin runs `!vps_unsuspend <name>`; unsuspending does not start it. Monitoring checks VPS processes concurrently every 0.25 seconds when checks finish in time and stops a matching container without a graceful wait. Detection is best-effort process-name matching, not a classifier for all illegal activity; names can be spoofed or falsely matched. Because this is process polling, the process can start before it is detected and stopped; this does not guarantee prevention before a VM boots. Run `!setsecurity` in the desired server text channel to receive security events.
 
 ## Service operations
 

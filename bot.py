@@ -13,7 +13,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 ADMIN_ID_VALUE = os.getenv("ADMIN_ID", "")
 ADMIN_USER_ID = int(ADMIN_ID_VALUE) if ADMIN_ID_VALUE.isdecimal() else None
 IMAGE_NAME = "ubuntu-systemd:24.04"
-PREFIX = "!"
+PREFIX = os.getenv("BOT_PREFIX", "!") or "!"
 DATA_DIR = "/opt/docker-vps-bot"
 DB_PATH = os.path.join(DATA_DIR, "vps_db.json")
 SECURITY_CONFIG_PATH = os.path.join(DATA_DIR, "security_cfg.json")
@@ -49,6 +49,13 @@ DEFAULT_SECURITY_RULES = {
     "crypto_miners": False,
     "port_scanners": False,
 }
+PRESENCE_MESSAGES = (
+    f"your VPS fleet • {PREFIX}vps_list",
+    f"VPS security • {PREFIX}security",
+    f"VPS control panel • {PREFIX}manage",
+    f"VPS commands • {PREFIX}help",
+)
+presence_message_index = 0
 
 logging.basicConfig(
     level=logging.INFO,
@@ -305,7 +312,7 @@ async def reinstall_vps(name: str, info: dict, db: dict) -> str:
     if info.get("security_suspended"):
         return (
             f"`{name}` is security-suspended. An admin must run "
-            f"`!vps_unsuspend {name}` before reinstalling it."
+            f"`{PREFIX}vps_unsuspend {name}` before reinstalling it."
         )
 
     rc, stdout, stderr = await run_cmd(["docker", "rm", "-f", name])
@@ -376,7 +383,7 @@ async def perform_action(name: str, action: str, info: dict, db: dict) -> str:
     if info.get("security_suspended") and action in {"start", "restart", "reinstall"}:
         return (
             f"Could not {action} `{name}` because it is security-suspended. "
-            f"An admin must run `!vps_unsuspend {name}` first."
+            f"An admin must run `{PREFIX}vps_unsuspend {name}` first."
         )
     if action == "reinstall":
         return await reinstall_vps(name, info, db)
@@ -724,9 +731,10 @@ class SecurityManageView(UserBoundView):
             "Security Settings",
             (
                 "Toggle the process-signature rules below. A match automatically stops "
-                "and security-suspends the VPS while preserving its data.\n"
+                "and security-suspends the VPS while preserving its data. ON means the "
+                "matching activity is blocked; OFF means this rule allows it.\n"
                 "Monitoring is best-effort; it cannot guarantee sub-second detection or "
-                "identify every illegal activity."
+                "stop a process before it starts."
             ),
             discord.Color.orange(),
         )
@@ -738,7 +746,11 @@ class SecurityManageView(UserBoundView):
         channel_id = config.get("log_channel_id")
         embed.add_field(
             name="Security log channel",
-            value=f"<#{channel_id}>" if channel_id else "Not configured — run `!setsecurity` in a text channel.",
+            value=(
+                f"<#{channel_id}>"
+                if channel_id
+                else f"Not configured — run `{PREFIX}setsecurity` in a text channel."
+            ),
             inline=True,
         )
         for name, rule in SECURITY_RULES.items():
@@ -831,7 +843,7 @@ async def enforce_security_rule(
             logger.error("Could not persist security suspension for %s: %s", name, error)
 
     rc, stdout, stderr = await run_cmd(
-        ["docker", "stop", "--time", "2", name],
+        ["docker", "stop", "--time", "0", name],
         timeout=10,
     )
     if rc != 0:
@@ -844,7 +856,7 @@ async def enforce_security_rule(
 security_failure_last_log: dict[str, float] = {}
 
 
-@tasks.loop(seconds=1)
+@tasks.loop(seconds=0.25)
 async def security_monitor() -> None:
     try:
         config = load_security_config()
@@ -855,7 +867,7 @@ async def security_monitor() -> None:
     if not config["enabled"]:
         return
 
-    for name, info in list(db.items()):
+    async def inspect_vps(name: str) -> tuple[str, tuple[str, str, str] | None] | None:
         try:
             rc, output, _ = await run_cmd(
                 ["docker", "top", name, "-eo", "comm,args"],
@@ -863,14 +875,19 @@ async def security_monitor() -> None:
             )
         except (RuntimeError, TimeoutError) as error:
             logger.error("Could not inspect processes for VPS %s: %s", name, error)
-            continue
+            return None
         if rc != 0:
-            continue
+            return None
 
         violation = detect_security_violation(output, config)
-        if violation is None:
-            continue
+        return (name, violation) if violation is not None else None
 
+    violations = await asyncio.gather(*(inspect_vps(name) for name in db))
+    for result in violations:
+        if result is None:
+            continue
+        name, violation = result
+        info = db[name]
         category, pattern, process_name = violation
         stopped, action_result = await enforce_security_rule(name, info, db)
         if stopped:
@@ -899,6 +916,22 @@ async def on_ready() -> None:
     logger.info("Logged in as %s (%s)", bot.user, bot.user.id if bot.user else "unknown")
     if not security_monitor.is_running():
         security_monitor.start()
+    if not rotate_presence.is_running():
+        rotate_presence.start()
+
+
+@tasks.loop(seconds=30)
+async def rotate_presence() -> None:
+    global presence_message_index
+    message = PRESENCE_MESSAGES[presence_message_index]
+    presence_message_index = (presence_message_index + 1) % len(PRESENCE_MESSAGES)
+    await bot.change_presence(
+        status=discord.Status.online,
+        activity=discord.Activity(
+            type=discord.ActivityType.watching,
+            name=message,
+        ),
+    )
 
 
 @bot.event
@@ -908,14 +941,14 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError) 
     if isinstance(error, commands.MissingRequiredArgument):
         return await reply_embed(
             ctx,
-            f"Missing argument: `{error.param.name}`. Use `!help` for usage.",
+            f"Missing argument: `{error.param.name}`. Use `{PREFIX}help` for usage.",
             title="Missing argument",
             color=discord.Color.orange(),
         )
     if isinstance(error, commands.BadArgument):
         return await reply_embed(
             ctx,
-            "Invalid argument. Use `!help` to check the command format.",
+            f"Invalid argument. Use `{PREFIX}help` to check the command format.",
             title="Invalid argument",
             color=discord.Color.orange(),
         )
@@ -1081,7 +1114,7 @@ async def run_user_vps_action(
     if action == "reinstall":
         return await reply_embed(
             ctx,
-            "Use `!manage` to reinstall a VPS with explicit confirmation.",
+            f"Use `{PREFIX}manage` to reinstall a VPS with explicit confirmation.",
             title="Use the management panel",
             color=discord.Color.orange(),
         )
