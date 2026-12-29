@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from datetime import datetime, timedelta, timezone
 
 import discord
 from discord.ext import commands, tasks
@@ -16,9 +17,11 @@ IMAGE_NAME = "ubuntu-systemd:24.04"
 PREFIX = os.getenv("BOT_PREFIX", "!") or "!"
 DATA_DIR = "/opt/docker-vps-bot"
 DB_PATH = os.path.join(DATA_DIR, "vps_db.json")
+ADMINS_PATH = os.path.join(DATA_DIR, "admins.json")
 SECURITY_CONFIG_PATH = os.path.join(DATA_DIR, "security_cfg.json")
 LXCFS_DIR = "/var/lib/lxcfs"
 MANAGE_PAGE_SIZE = 25
+MAX_EXPIRY_DAYS = 36500
 
 SECURITY_RULES = {
     "virtual_machines": {
@@ -164,6 +167,20 @@ def save_db(data: dict) -> None:
     save_json(DB_PATH, data)
 
 
+def load_admins() -> set[int]:
+    admins = load_json(ADMINS_PATH, {}).get("user_ids", [])
+    if not isinstance(admins, list) or any(
+        not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0
+        for user_id in admins
+    ):
+        raise ValueError("Admin configuration 'user_ids' must be a list of positive user IDs.")
+    return set(admins)
+
+
+def save_admins(admins: set[int]) -> None:
+    save_json(ADMINS_PATH, {"user_ids": sorted(admins)})
+
+
 def load_security_config() -> dict:
     config = load_json(SECURITY_CONFIG_PATH, {})
     config.setdefault("enabled", True)
@@ -252,13 +269,75 @@ async def run_cmd(cmd: list[str], timeout: int = 60) -> tuple[int, str, str]:
 
 
 def is_admin(ctx: commands.Context) -> bool:
+    return is_admin_id(ctx.author.id)
+
+
+def is_admin_id(user_id: int) -> bool:
+    return (
+        ADMIN_USER_ID is not None
+        and (user_id == ADMIN_USER_ID or user_id in load_admins())
+    )
+
+
+def is_main_admin(ctx: commands.Context) -> bool:
     return ADMIN_USER_ID is not None and ctx.author.id == ADMIN_USER_ID
 
 
 def can_manage(user_id: int, info: dict) -> bool:
-    return (
-        ADMIN_USER_ID is not None and user_id == ADMIN_USER_ID
-    ) or info.get("owner_id") == user_id
+    return is_admin_id(user_id) or info.get("owner_id") == user_id
+
+
+def expiry_timestamp(days: int) -> str:
+    if not 1 <= days <= MAX_EXPIRY_DAYS:
+        raise ValueError(f"Expiry days must be between 1 and {MAX_EXPIRY_DAYS}.")
+    return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+
+
+def is_expired(info: dict) -> bool:
+    expires_at = info.get("expires_at")
+    if expires_at is None:
+        return False
+    try:
+        expiry = datetime.fromisoformat(expires_at)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        logger.error("Invalid VPS expiry timestamp: %r", expires_at)
+        return True
+    return datetime.now(timezone.utc) >= expiry.astimezone(timezone.utc)
+
+
+def expiry_description(info: dict) -> str:
+    expires_at = info.get("expires_at")
+    if expires_at is None:
+        return "No expiry (legacy VPS)"
+    try:
+        expiry = datetime.fromisoformat(expires_at)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return "Invalid expiry — admin intervention required"
+    state = "Expired" if is_expired(info) else "Expires"
+    return f"{state} <t:{int(expiry.timestamp())}:R>"
+
+
+def renew_vps_expiry(name: str, info: dict, days: int, db: dict) -> str:
+    if not is_expired(info):
+        return f"`{name}` has not expired yet; it can only be renewed after expiry."
+    try:
+        new_expiry = expiry_timestamp(days)
+    except ValueError as error:
+        return str(error)
+
+    previous_expiry = info.get("expires_at")
+    info["expires_at"] = new_expiry
+    try:
+        save_db(db)
+    except OSError as error:
+        info["expires_at"] = previous_expiry
+        logger.error("Could not save the renewal for %s: %s", name, error)
+        return f"Could not renew `{name}` because the VPS database could not be saved."
+    return f"Renewed `{name}` for {days} days. It remains stopped until started by an owner or admin."
 
 
 def sanitize_name(raw: str) -> str:
@@ -308,7 +387,25 @@ async def get_vps_status(name: str) -> str:
     return status if rc == 0 else "missing"
 
 
+async def get_vps_metrics(name: str) -> tuple[str, str]:
+    rc, output, stderr = await run_cmd(
+        ["docker", "stats", "--no-stream", "--format", "{{.CPUPerc}}|{{.MemUsage}}", name],
+        timeout=10,
+    )
+    if rc != 0:
+        raise RuntimeError(command_error(rc, output, stderr))
+    values = output.split("|", maxsplit=1)
+    if len(values) != 2:
+        raise RuntimeError(f"Unexpected Docker stats output for {name}.")
+    return values[0].strip(), values[1].strip()
+
+
 async def reinstall_vps(name: str, info: dict, db: dict) -> str:
+    if is_expired(info):
+        return (
+            f"Could not reinstall `{name}` because it has expired. An admin must "
+            f"run `{PREFIX}vps_renew {name} <days>` first."
+        )
     if info.get("security_suspended"):
         return (
             f"`{name}` is security-suspended. An admin must run "
@@ -379,7 +476,92 @@ async def create_sshx_link(name: str) -> tuple[str | None, str]:
     return None, detail[:1000]
 
 
+async def create_pinggy_link(name: str) -> tuple[str | None, str]:
+    script = (
+        "set -e; "
+        "service ssh start; "
+        "if [ -s /tmp/pinggy.pid ]; then "
+        "  kill \"$(cat /tmp/pinggy.pid)\" 2>/dev/null || true; "
+        "fi; "
+        "rm -f /tmp/pinggy.log; "
+        "nohup ssh -p 443 -o StrictHostKeyChecking=no "
+        "-o ServerAliveInterval=30 -o ExitOnForwardFailure=yes "
+        "-R0:localhost:22 tcp@a.pinggy.io "
+        "> /tmp/pinggy.log 2>&1 < /dev/null & echo $! > /tmp/pinggy.pid; "
+        "for i in $(seq 1 30); do "
+        "  if grep -Eiq 'tcp://|Forwarding TCP' /tmp/pinggy.log 2>/dev/null; then break; fi; "
+        "  sleep 1; "
+        "done; "
+        "cat /tmp/pinggy.log 2>/dev/null || true"
+    )
+    rc, stdout, stderr = await run_cmd(
+        ["docker", "exec", name, "bash", "-lc", script],
+        timeout=45,
+    )
+    output = f"{stdout}\n{stderr}".strip()
+    match = re.search(
+        r"(?:tcp://)?([a-zA-Z0-9.-]+):(\d{2,5})",
+        output,
+    )
+    if match:
+        host, port = match.groups()
+        return f"ssh -p {port} root@{host}", ""
+    detail = "\n".join(output.splitlines()[-15:]) if output else command_error(rc, stdout, stderr)
+    return None, detail[:1000]
+
+
+async def create_tailscale_link(name: str) -> tuple[str | None, str]:
+    script = (
+        "set -e; "
+        "if ! command -v tailscale >/dev/null 2>&1; then "
+        "  curl -fsSL https://tailscale.com/install.sh | sh; "
+        "fi; "
+        "mkdir -p /dev/net /var/lib/tailscale; "
+        "if [ ! -c /dev/net/tun ]; then mknod /dev/net/tun c 10 200; fi; "
+        "chmod 600 /dev/net/tun; "
+        "service ssh start; "
+        "if ! pgrep -x tailscaled >/dev/null 2>&1; then "
+        "  nohup tailscaled --state=/var/lib/tailscale/tailscaled.state "
+        "> /tmp/tailscaled.log 2>&1 < /dev/null & "
+        "fi; "
+        "for i in $(seq 1 30); do "
+        "  if tailscale status >/dev/null 2>&1; then break; fi; "
+        "  sleep 1; "
+        "done; "
+        "if tailscale ip -4 >/dev/null 2>&1; then "
+        "  tailscale ip -4; "
+        "else "
+        "  tailscale up --accept-dns=false 2>&1 || true; "
+        "fi"
+    )
+    rc, stdout, stderr = await run_cmd(
+        ["docker", "exec", name, "bash", "-lc", script],
+        timeout=180,
+    )
+    output = f"{stdout}\n{stderr}".strip()
+    auth_url = re.search(r"https://login\.tailscale\.com/a/[A-Za-z0-9_-]+", output)
+    if auth_url:
+        return auth_url.group(0), ""
+    ip_address = re.search(r"(?m)^\s*(100\.\d{1,3}\.\d{1,3}\.\d{1,3})\s*$", output)
+    if ip_address:
+        return f"ssh root@{ip_address.group(1)}", ""
+    detail = "\n".join(output.splitlines()[-15:]) if output else command_error(rc, stdout, stderr)
+    return None, detail[:1000]
+
+
 async def perform_action(name: str, action: str, info: dict, db: dict) -> str:
+    if is_expired(info) and action in {
+        "start",
+        "restart",
+        "reinstall",
+        "sshx",
+        "pinggy",
+        "tailscale",
+    }:
+        return (
+            f"Could not {action} `{name}` because it has expired. An admin must run "
+            f"`{PREFIX}vps_renew {name} <days>` before it can be started or accessed."
+        )
     if info.get("security_suspended") and action in {"start", "restart", "reinstall"}:
         return (
             f"Could not {action} `{name}` because it is security-suspended. "
@@ -392,6 +574,18 @@ async def perform_action(name: str, action: str, info: dict, db: dict) -> str:
         if link:
             return f"SSHX access link for `{name}`:\n<{link}>"
         return f"Could not get an SSHX link for `{name}`:\n{error}"
+    if action == "pinggy":
+        link, error = await create_pinggy_link(name)
+        if link:
+            return f"Pinggy SSH command for `{name}`:\n```{link}```"
+        return f"Could not create a Pinggy SSH tunnel for `{name}`:\n{error}"
+    if action == "tailscale":
+        link, error = await create_tailscale_link(name)
+        if link and link.startswith("https://"):
+            return f"Authenticate `{name}` with this Tailscale link:\n<{link}>"
+        if link:
+            return f"Tailscale is connected for `{name}`. SSH command:\n```{link}```"
+        return f"Could not start Tailscale for `{name}`:\n{error}"
 
     docker_action = {
         "start": "start",
@@ -402,6 +596,9 @@ async def perform_action(name: str, action: str, info: dict, db: dict) -> str:
     if rc != 0:
         return f"Could not {action} `{name}`: {command_error(rc, stdout, stderr)[:900]}"
     return f"`{name}` {action}ed successfully." if action != "stop" else f"`{name}` stopped successfully."
+
+
+active_manage_views = set()
 
 
 class UserBoundView(discord.ui.View):
@@ -445,6 +642,7 @@ class UserBoundView(discord.ui.View):
             )
 
     async def on_timeout(self) -> None:
+        active_manage_views.discard(self)
         message = getattr(self, "message", None)
         if message is not None:
             for item in self.children:
@@ -499,6 +697,59 @@ class ReinstallConfirmView(UserBoundView):
         )
 
 
+class RenewVPSModal(discord.ui.Modal, title="Renew VPS"):
+    days = discord.ui.TextInput(
+        label="Renewal days",
+        placeholder="30",
+        required=True,
+        max_length=5,
+    )
+
+    def __init__(self, owner_id: int, name: str):
+        super().__init__()
+        self.owner_id = owner_id
+        self.name = name
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.owner_id or not is_admin_id(interaction.user.id):
+            return await interaction.response.send_message(
+                embed=make_embed(
+                    "Access denied",
+                    "Only an admin can renew a VPS.",
+                    discord.Color.red(),
+                ),
+                ephemeral=True,
+            )
+        db = load_db()
+        info = db.get(self.name)
+        if info is None:
+            return await interaction.response.send_message(
+                embed=make_embed(
+                    "VPS not found",
+                    f"`{self.name}` was not found.",
+                    discord.Color.red(),
+                ),
+                ephemeral=True,
+            )
+        try:
+            days = int(self.days.value)
+        except ValueError:
+            return await interaction.response.send_message(
+                embed=make_embed(
+                    "Invalid renewal",
+                    "Enter a whole number of days.",
+                    discord.Color.orange(),
+                ),
+                ephemeral=True,
+            )
+        result = renew_vps_expiry(self.name, info, days, db)
+        color = discord.Color.green() if result.startswith("Renewed") else discord.Color.orange()
+        await interaction.response.send_message(
+            embed=make_embed("VPS renewal", result, color),
+            ephemeral=True,
+        )
+
+
 class VPSManageView(UserBoundView):
     ACTION_LABELS = {
         "start": ("Start", discord.ButtonStyle.success),
@@ -506,6 +757,9 @@ class VPSManageView(UserBoundView):
         "restart": ("Restart", discord.ButtonStyle.primary),
         "reinstall": ("Reinstall", discord.ButtonStyle.danger),
         "sshx": ("Get SSHX", discord.ButtonStyle.primary),
+        "pinggy": ("Pinggy SSH", discord.ButtonStyle.primary),
+        "tailscale": ("Tailscale", discord.ButtonStyle.primary),
+        "refresh": ("Refresh status", discord.ButtonStyle.secondary),
     }
 
     def __init__(
@@ -520,20 +774,30 @@ class VPSManageView(UserBoundView):
         self.page = 0
         self.message: discord.Message | None = None
         self._add_select()
-        for action, (label, style) in self.ACTION_LABELS.items():
+        for index, (action, (label, style)) in enumerate(self.ACTION_LABELS.items()):
             button = discord.ui.Button(
                 label=label,
                 style=style,
-                row=1,
+                row=1 if index < 5 else 2,
                 disabled=selected_name is None,
             )
             button.callback = self._action_callback(action)
             self.add_item(button)
 
+        if is_admin_id(owner_id):
+            renew = discord.ui.Button(
+                label="Renew expired VPS",
+                style=discord.ButtonStyle.success,
+                row=2,
+                disabled=selected_name is None,
+            )
+            renew.callback = self._renew_callback
+            self.add_item(renew)
+
         previous = discord.ui.Button(
             label="Previous",
             style=discord.ButtonStyle.secondary,
-            row=2,
+            row=3,
             disabled=True,
         )
         previous.callback = self._page_callback(-1)
@@ -542,7 +806,7 @@ class VPSManageView(UserBoundView):
         following = discord.ui.Button(
             label="Next",
             style=discord.ButtonStyle.secondary,
-            row=2,
+            row=3,
             disabled=len(entries) <= MANAGE_PAGE_SIZE,
         )
         following.callback = self._page_callback(1)
@@ -575,7 +839,7 @@ class VPSManageView(UserBoundView):
         self.vps_select = select
         self.add_item(select)
 
-    def embed(self) -> discord.Embed:
+    async def embed(self) -> discord.Embed:
         embed = discord.Embed(
             title="VPS Management",
             description=(
@@ -584,18 +848,29 @@ class VPSManageView(UserBoundView):
             ),
             color=discord.Color.blurple(),
         )
-        selected = next(
-            (
-                info
-                for name, info in self.entries
-                if name == self.selected_name
-            ),
-            None,
-        )
+        selected = load_db().get(self.selected_name) if self.selected_name else None
         if selected is not None:
             embed.add_field(name="Selected VPS", value=f"`{self.selected_name}`", inline=False)
             embed.add_field(name="RAM", value=f"{selected.get('ram_mb', '?')} MB")
             embed.add_field(name="CPU", value=str(selected.get("cores", "?")))
+            embed.add_field(name="Expiry", value=expiry_description(selected), inline=False)
+            try:
+                status = await get_vps_status(self.selected_name)
+            except (RuntimeError, TimeoutError) as error:
+                logger.warning("Could not retrieve status for %s: %s", self.selected_name, error)
+                status = f"Unavailable: {str(error)[:300]}"
+            embed.add_field(name="Status", value=status, inline=True)
+            try:
+                cpu_usage, memory_usage = await get_vps_metrics(self.selected_name)
+                embed.add_field(name="CPU usage", value=cpu_usage, inline=True)
+                embed.add_field(name="RAM usage", value=memory_usage, inline=True)
+            except (RuntimeError, TimeoutError) as error:
+                logger.warning("Could not retrieve live metrics for %s: %s", self.selected_name, error)
+                embed.add_field(
+                    name="Live metrics",
+                    value=f"Unavailable: {str(error)[:300]}",
+                    inline=False,
+                )
             embed.add_field(
                 name="Security suspension",
                 value="Suspended — admin unsuspend required"
@@ -615,16 +890,17 @@ class VPSManageView(UserBoundView):
     async def _select_callback(self, interaction: discord.Interaction) -> None:
         self.selected_name = self.vps_select.values[0]
         for item in self.children:
-            if isinstance(item, discord.ui.Button) and item.row == 1:
+            if isinstance(item, discord.ui.Button) and item.row in {1, 2}:
                 item.disabled = False
-        await interaction.response.edit_message(embed=self.embed(), view=self)
+        await interaction.response.defer()
+        await interaction.edit_original_response(embed=await self.embed(), view=self)
 
     def _page_callback(self, direction: int):
         async def callback(interaction: discord.Interaction) -> None:
             self.page = min(max(self.page + direction, 0), self.page_count - 1)
             self.selected_name = None
             for item in self.children:
-                if isinstance(item, discord.ui.Button) and item.row == 1:
+                if isinstance(item, discord.ui.Button) and item.row in {1, 2}:
                     item.disabled = True
                 elif isinstance(item, discord.ui.Button) and item.label == "Previous":
                     item.disabled = self.page == 0
@@ -632,9 +908,31 @@ class VPSManageView(UserBoundView):
                     item.disabled = self.page == self.page_count - 1
             self.remove_item(self.vps_select)
             self._add_select()
-            await interaction.response.edit_message(embed=self.embed(), view=self)
+            await interaction.response.defer()
+            await interaction.edit_original_response(embed=await self.embed(), view=self)
 
         return callback
+
+    async def _renew_callback(self, interaction: discord.Interaction) -> None:
+        if self.selected_name is None:
+            return await interaction.response.send_message(
+                embed=make_embed(
+                    "Select a VPS",
+                    "Choose a VPS before renewing.",
+                    discord.Color.orange(),
+                ),
+                ephemeral=True,
+            )
+        if not is_expired(load_db().get(self.selected_name, {})):
+            return await interaction.response.send_message(
+                embed=make_embed(
+                    "VPS not expired",
+                    "A VPS can only be renewed after it expires.",
+                    discord.Color.orange(),
+                ),
+                ephemeral=True,
+            )
+        await interaction.response.send_modal(RenewVPSModal(interaction.user.id, self.selected_name))
 
     def _action_callback(self, action: str):
         async def callback(interaction: discord.Interaction) -> None:
@@ -648,6 +946,9 @@ class VPSManageView(UserBoundView):
                     ),
                     ephemeral=True,
                 )
+            if action == "refresh":
+                await interaction.response.defer()
+                return await interaction.edit_original_response(embed=await self.embed(), view=self)
             db = load_db()
             info = db.get(name)
             if not info or not can_manage(interaction.user.id, info):
@@ -673,7 +974,7 @@ class VPSManageView(UserBoundView):
                 confirmation.message = await interaction.original_response()
                 return
 
-            await interaction.response.defer()
+            await interaction.response.defer(ephemeral=True)
             result = await perform_action(name, action, info, db)
             title = "SSHX access" if action == "sshx" else f"VPS {action.title()}"
             color = discord.Color.red() if result.startswith("Could not") else discord.Color.green()
@@ -682,6 +983,24 @@ class VPSManageView(UserBoundView):
             )
 
         return callback
+
+
+@tasks.loop(seconds=15)
+async def refresh_manage_panels() -> None:
+    for view in tuple(active_manage_views):
+        if view.message is None or view.selected_name is None:
+            continue
+        try:
+            await view.message.edit(embed=await view.embed(), view=view)
+        except (
+            discord.HTTPException,
+            OSError,
+            json.JSONDecodeError,
+            ValueError,
+            RuntimeError,
+            TimeoutError,
+        ) as error:
+            logger.warning("Could not refresh a VPS management panel: %s", error)
 
 
 class SecurityManageView(UserBoundView):
@@ -856,6 +1175,40 @@ async def enforce_security_rule(
 security_failure_last_log: dict[str, float] = {}
 
 
+@tasks.loop(seconds=30)
+async def expiry_monitor() -> None:
+    await enforce_expired_vps()
+
+
+async def enforce_expired_vps() -> None:
+    try:
+        db = load_db()
+    except (OSError, json.JSONDecodeError, ValueError) as error:
+        logger.error("Expiry monitor could not load the VPS database: %s", error)
+        return
+
+    for name, info in db.items():
+        if not is_expired(info):
+            continue
+        try:
+            status = await get_vps_status(name)
+            if status != "running":
+                continue
+            rc, stdout, stderr = await run_cmd(
+                ["docker", "stop", "--time", "0", name],
+                timeout=10,
+            )
+        except (RuntimeError, TimeoutError) as error:
+            logger.error("Could not stop expired VPS %s: %s", name, error)
+            continue
+        if rc != 0:
+            logger.error(
+                "Could not stop expired VPS %s: %s",
+                name,
+                command_error(rc, stdout, stderr),
+            )
+
+
 @tasks.loop(seconds=0.25)
 async def security_monitor() -> None:
     try:
@@ -914,8 +1267,13 @@ async def security_monitor() -> None:
 @bot.event
 async def on_ready() -> None:
     logger.info("Logged in as %s (%s)", bot.user, bot.user.id if bot.user else "unknown")
+    await enforce_expired_vps()
     if not security_monitor.is_running():
         security_monitor.start()
+    if not expiry_monitor.is_running():
+        expiry_monitor.start()
+    if not refresh_manage_panels.is_running():
+        refresh_manage_panels.start()
     if not rotate_presence.is_running():
         rotate_presence.start()
 
@@ -963,20 +1321,46 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError) 
     )
 
 
-@bot.command(name="vps_create", help="Create a VPS for a Discord member (admin only).")
+@bot.command(
+    name="vps_create",
+    help="Create a time-limited VPS for a Discord member (admin only).",
+    usage="<member> <ram_mb> <cores> [cpuset] <days>",
+)
 async def vps_create(
     ctx: commands.Context,
     member: discord.Member,
     ram_mb: int,
     cores: int,
-    cpuset: str = "",
+    *options: str,
 ) -> None:
     if not is_admin(ctx):
         return await reply_embed(
             ctx,
-            "Only the configured admin user can create VPS instances.",
+            "Only a bot admin can create VPS instances.",
             title="Access denied",
             color=discord.Color.red(),
+        )
+    cpuset = ""
+    if len(options) == 1:
+        expiry_text = options[0]
+    elif len(options) == 2:
+        cpuset, expiry_text = options
+    else:
+        return await reply_embed(
+            ctx,
+            f"Use `{PREFIX}vps_create @member <ram_mb> <cores> [cpuset] <days>`.",
+            title="Invalid VPS expiry",
+            color=discord.Color.orange(),
+        )
+    try:
+        expiry_days = int(expiry_text)
+        expires_at = expiry_timestamp(expiry_days)
+    except ValueError:
+        return await reply_embed(
+            ctx,
+            f"Expiry days must be a whole number from 1 to {MAX_EXPIRY_DAYS}.",
+            title="Invalid VPS expiry",
+            color=discord.Color.orange(),
         )
     if ram_mb < 512 or cores < 1:
         return await reply_embed(
@@ -1027,6 +1411,7 @@ async def vps_create(
         "cores": cores,
         "cpuset": cpuset or None,
         "container_id": container_id[:12],
+        "expires_at": expires_at,
     }
     save_db(db)
     await message.edit(
@@ -1039,10 +1424,90 @@ async def vps_create(
                 f"• Name: `{name}` (`{container_id[:12]}`)\n"
                 f"• Specifications: `{ram_mb} MB` RAM | `{cores}` CPU"
                 + (f" | CPU set `{cpuset}`" if cpuset else "")
+                + f"\n• Expiry: <t:{int(datetime.fromisoformat(expires_at).timestamp())}:F>"
             ),
             discord.Color.green(),
         ),
     )
+
+
+@bot.command(name="admin_add", help="Grant bot admin access to a member (main admin only).")
+async def admin_add(ctx: commands.Context, member: discord.Member) -> None:
+    if not is_main_admin(ctx):
+        return await reply_embed(
+            ctx,
+            "Only the configured main admin can grant bot admin access.",
+            title="Access denied",
+            color=discord.Color.red(),
+        )
+    if member.id == ADMIN_USER_ID:
+        return await reply_embed(ctx, "The main admin already has full access.", title="Admin unchanged")
+    admins = load_admins()
+    if member.id in admins:
+        return await reply_embed(ctx, f"{member.mention} is already a bot admin.", title="Admin unchanged")
+    admins.add(member.id)
+    try:
+        save_admins(admins)
+    except OSError as error:
+        logger.error("Could not grant bot admin access to %s: %s", member.id, error)
+        return await reply_embed(
+            ctx,
+            "Could not save the admin list. No admin access was granted.",
+            title="Admin update failed",
+            color=discord.Color.red(),
+        )
+    await reply_embed(
+        ctx,
+        f"{member.mention} can now manage bot VPS operations. Only you can add or remove admins.",
+        title="Bot admin added",
+        color=discord.Color.green(),
+    )
+
+
+@bot.command(name="admin_remove", help="Revoke bot admin access from a member (main admin only).")
+async def admin_remove(ctx: commands.Context, member: discord.Member) -> None:
+    if not is_main_admin(ctx):
+        return await reply_embed(
+            ctx,
+            "Only the configured main admin can revoke bot admin access.",
+            title="Access denied",
+            color=discord.Color.red(),
+        )
+    admins = load_admins()
+    if member.id not in admins:
+        return await reply_embed(ctx, f"{member.mention} is not a secondary bot admin.", title="Admin unchanged")
+    admins.remove(member.id)
+    try:
+        save_admins(admins)
+    except OSError as error:
+        logger.error("Could not revoke bot admin access from %s: %s", member.id, error)
+        return await reply_embed(
+            ctx,
+            "Could not save the admin list. Admin access was not changed.",
+            title="Admin update failed",
+            color=discord.Color.red(),
+        )
+    await reply_embed(
+        ctx,
+        f"Bot admin access was removed from {member.mention}.",
+        title="Bot admin removed",
+        color=discord.Color.green(),
+    )
+
+
+@bot.command(name="admin_list", help="List bot admins (main admin only).")
+async def admin_list(ctx: commands.Context) -> None:
+    if not is_main_admin(ctx):
+        return await reply_embed(
+            ctx,
+            "Only the configured main admin can view the bot admin list.",
+            title="Access denied",
+            color=discord.Color.red(),
+        )
+    secondary_admins = sorted(load_admins())
+    lines = [f"• Main admin: <@{ADMIN_USER_ID}>"]
+    lines.extend(f"• Admin: <@{user_id}>" for user_id in secondary_admins)
+    await reply_embed(ctx, "\n".join(lines), title="Bot admins")
 
 
 @bot.command(name="vps_list", help="List your VPS instances; the admin can see all VPS instances.")
@@ -1065,7 +1530,8 @@ async def vps_list(ctx: commands.Context) -> None:
         status = await get_vps_status(name)
         lines.append(
             f"• `{name}` — <@{info['owner_id']}> | "
-            f"`{info['ram_mb']} MB` | `{info['cores']} CPU` | **{status}**"
+            f"`{info['ram_mb']} MB` | `{info['cores']} CPU` | **{status}** | "
+            f"{expiry_description(info)}"
         )
     await reply_embed(ctx, "\n".join(lines)[:3900], title="Your VPS instances")
 
@@ -1075,7 +1541,7 @@ async def vps_admin_list(ctx: commands.Context) -> None:
     if not is_admin(ctx):
         return await reply_embed(
             ctx,
-            "Only the configured admin user can use this command.",
+            "Only a bot admin can use this command.",
             title="Access denied",
             color=discord.Color.red(),
         )
@@ -1092,7 +1558,7 @@ async def vps_admin_list(ctx: commands.Context) -> None:
         lines.append(
             f"• `{name}` (`{info.get('container_id') or '?'}`) — "
             f"<@{info['owner_id']}> | `{info['ram_mb']} MB` | "
-            f"`{cpu_text}` | **{status}**"
+            f"`{cpu_text}` | **{status}** | {expiry_description(info)}"
         )
     await reply_embed(ctx, "\n".join(lines)[:3900], title="All VPS instances")
 
@@ -1123,22 +1589,22 @@ async def run_user_vps_action(
     await reply_embed(ctx, result, title=f"VPS {action.title()}", color=color)
 
 
-@bot.command(name="vps_start", help="Start a VPS you own, or any VPS as the configured admin.")
+@bot.command(name="vps_start", help="Start a VPS you own, or any VPS as a bot admin.")
 async def vps_start(ctx: commands.Context, name: str) -> None:
     await run_user_vps_action(ctx, name, "start")
 
 
-@bot.command(name="vps_stop", help="Stop a VPS you own, or any VPS as the configured admin.")
+@bot.command(name="vps_stop", help="Stop a VPS you own, or any VPS as a bot admin.")
 async def vps_stop(ctx: commands.Context, name: str) -> None:
     await run_user_vps_action(ctx, name, "stop")
 
 
-@bot.command(name="vps_restart", help="Restart a VPS you own, or any VPS as the configured admin.")
+@bot.command(name="vps_restart", help="Restart a VPS you own, or any VPS as a bot admin.")
 async def vps_restart(ctx: commands.Context, name: str) -> None:
     await run_user_vps_action(ctx, name, "restart")
 
 
-@bot.command(name="vps_status", help="Show a VPS's state; owners and the configured admin can use this.")
+@bot.command(name="vps_status", help="Show a VPS's state; owners and bot admins can use this.")
 async def vps_status(ctx: commands.Context, name: str) -> None:
     db = load_db()
     info = db.get(name)
@@ -1155,6 +1621,7 @@ async def vps_status(ctx: commands.Context, name: str) -> None:
         discord.Color.green() if status == "running" else discord.Color.orange()
     )
     details = f"`{name}` is **{status}**."
+    details += f"\n{expiry_description(info)}."
     if suspended:
         details += "\nSecurity-suspended — an admin must unsuspend it before it can start."
     await reply_embed(ctx, details, title="VPS status", color=color)
@@ -1171,7 +1638,7 @@ async def vps_resize(
     if not is_admin(ctx):
         return await reply_embed(
             ctx,
-            "Only the configured admin user can resize VPS instances.",
+            "Only a bot admin can resize VPS instances.",
             title="Access denied",
             color=discord.Color.red(),
         )
@@ -1228,12 +1695,35 @@ async def vps_resize(
     )
 
 
+@bot.command(name="vps_renew", help="Renew an expired VPS (admin only).")
+async def vps_renew(ctx: commands.Context, name: str, days: int) -> None:
+    if not is_admin(ctx):
+        return await reply_embed(
+            ctx,
+            "Only a bot admin can renew VPS instances.",
+            title="Access denied",
+            color=discord.Color.red(),
+        )
+    db = load_db()
+    info = db.get(name)
+    if info is None:
+        return await reply_embed(
+            ctx,
+            f"`{name}` was not found in the VPS database.",
+            title="VPS not found",
+            color=discord.Color.orange(),
+        )
+    result = renew_vps_expiry(name, info, days, db)
+    color = discord.Color.green() if result.startswith("Renewed") else discord.Color.orange()
+    await reply_embed(ctx, result, title="VPS renewal", color=color)
+
+
 @bot.command(name="vps_del", help="Delete a VPS instance and its files (admin only).")
 async def vps_del(ctx: commands.Context, name: str) -> None:
     if not is_admin(ctx):
         return await reply_embed(
             ctx,
-            "Only the configured admin user can delete VPS instances.",
+            "Only a bot admin can delete VPS instances.",
             title="Access denied",
             color=discord.Color.red(),
         )
@@ -1268,7 +1758,7 @@ async def vps_unsuspend(ctx: commands.Context, name: str) -> None:
     if not is_admin(ctx):
         return await reply_embed(
             ctx,
-            "Only the configured admin user can unsuspend VPS instances.",
+            "Only a bot admin can unsuspend VPS instances.",
             title="Access denied",
             color=discord.Color.red(),
         )
@@ -1321,6 +1811,13 @@ async def vps_sshx(ctx: commands.Context, name: str) -> None:
             "You do not have access to that VPS, or it does not exist.",
             title="VPS unavailable",
             color=discord.Color.red(),
+        )
+    if is_expired(info):
+        return await reply_embed(
+            ctx,
+            f"`{name}` has expired. An admin must renew it before access is available.",
+            title="VPS expired",
+            color=discord.Color.orange(),
         )
 
     message = await reply_embed(
@@ -1399,8 +1896,9 @@ async def manage(ctx: commands.Context, name: str | None = None) -> None:
             )
 
     view = VPSManageView(ctx.author.id, entries, selected_name)
+    active_manage_views.add(view)
     try:
-        view.message = await ctx.author.send(embed=view.embed(), view=view)
+        view.message = await ctx.author.send(embed=await view.embed(), view=view)
     except discord.Forbidden:
         return await reply_embed(
             ctx,
@@ -1422,7 +1920,7 @@ async def security(ctx: commands.Context) -> None:
     if not is_admin(ctx):
         return await reply_embed(
             ctx,
-            "Only the configured admin user can manage security settings.",
+            "Only a bot admin can manage security settings.",
             title="Access denied",
             color=discord.Color.red(),
         )
@@ -1455,7 +1953,7 @@ async def set_security_channel(ctx: commands.Context) -> None:
     if not is_admin(ctx):
         return await reply_embed(
             ctx,
-            "Only the configured admin user can set the security log channel.",
+            "Only a bot admin can set the security log channel.",
             title="Access denied",
             color=discord.Color.red(),
         )

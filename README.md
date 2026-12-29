@@ -12,11 +12,11 @@ A Discord bot for provisioning and managing Ubuntu 24.04 VPS containers with Doc
    sudo bash install.sh
    ```
 
-4. Enter the bot token, the numeric Discord user ID that will be the sole bot administrator, and a command prefix. Leave the prefix blank to use `!`; custom prefixes may be 1-16 letters, numbers, or `! ? . _ -`.
+4. Enter the bot token, the numeric Discord user ID of the main admin, and a command prefix. Leave the prefix blank to use `!`; custom prefixes may be 1-16 letters, numbers, or `! ? . _ -`.
 
 The installer builds the `ubuntu-systemd:24.04` image, creates `/opt/docker-vps-bot/venv`, stores configuration in `/etc/default/bot`, and enables the `bot.service` systemd service. Existing VPS database records are preserved when reinstalling the bot.
 
-The bot needs access to Docker and runs as root so it can manage privileged VPS containers. Only the configured admin user can create, resize, or delete VPS instances; VPS owners can manage their own instances. Discord server administrator permissions and role names do not grant bot administrator access.
+The bot needs access to Docker and runs as root so it can manage privileged VPS containers. The configured main admin can grant/revoke secondary bot admins; secondary admins can perform VPS operations, but only the main admin can manage the admin list. VPS owners can manage their own instances. Discord server administrator permissions and role names do not grant bot administrator access.
 
 ## Commands
 
@@ -25,7 +25,10 @@ Examples below use the default `!` prefix. Replace it with the prefix entered du
 | Command | Description |
 | --- | --- |
 | `!help` | Show every command and its usage in an embed |
-| `!vps_create @member <ram_mb> <cores> [cpuset]` | Create a VPS (admin only) |
+| `!vps_create @member <ram_mb> <cores> [cpuset] <days>` | Create a VPS with an expiry (admin only) |
+| `!admin_add @member` | Grant bot admin access (main admin only) |
+| `!admin_remove @member` | Revoke bot admin access (main admin only) |
+| `!admin_list` | List bot admins (main admin only) |
 | `!vps_list` | List your VPS instances; the admin sees all instances |
 | `!vps_admin_list` | List all VPS instances (admin only) |
 | `!vps_start <name>` | Start a VPS you own |
@@ -33,6 +36,7 @@ Examples below use the default `!` prefix. Replace it with the prefix entered du
 | `!vps_restart <name>` | Restart a VPS you own |
 | `!vps_status <name>` | Show a VPS's current status |
 | `!vps_resize <name> <ram_mb> <cores> [cpuset]` | Change resource limits without recreating the container (admin only) |
+| `!vps_renew <name> <days>` | Renew an expired VPS; it remains stopped until started (admin only) |
 | `!vps_del <name>` | Delete a VPS (admin only) |
 | `!vps_unsuspend <name>` | Clear a security suspension (admin only) |
 | `!vps_sshx <name>` | Create an SSHX link and send it privately |
@@ -40,7 +44,11 @@ Examples below use the default `!` prefix. Replace it with the prefix entered du
 | `!security` | Open the admin-only security rules panel |
 | `!setsecurity` | Set the current text channel as the security log channel (admin only) |
 
-The management panel provides start, stop, restart, reinstall, and SSHX actions. Reinstall requires a second confirmation and permanently erases files in that VPS.
+The management panel refreshes container status, CPU usage, and RAM usage every 15 seconds. It provides start, stop, restart, reinstall, SSHX, Pinggy SSH, and Tailscale actions, plus an admin-only renewal button for expired VPS instances. Reinstall requires a second confirmation and permanently erases files in that VPS.
+
+New VPS instances require an expiry duration in days. The number of days is the final argument; for example, `!vps_create @member 2048 2 30` creates a 30-day VPS, and `!vps_create @member 2048 2 0-1 30` also limits it to CPU set `0-1`. Expired VPS containers are stopped automatically and cannot be started or accessed until a bot admin renews them. Older database records without an expiry remain unchanged.
+
+Pinggy and Tailscale are installed/launched inside the selected container when their management action is used. Pinggy returns an SSH command; SSH access still requires a valid SSH credential configured for that VPS. Tailscale returns its device authentication link on first use, then shows the VPS's Tailscale SSH address after it is connected. These features require outbound internet access from the container.
 
 When online, the bot rotates its Discord **Watching** activity every 30 seconds with VPS-related messages and command hints.
 
