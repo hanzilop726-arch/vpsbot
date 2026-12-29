@@ -24,7 +24,7 @@ Examples below use the default `!` prefix. Replace it with the prefix entered du
 
 | Command | Description |
 | --- | --- |
-| `!help` | Show every command and its usage in an embed |
+| `!help` | Open a help menu with a dropdown for All, VPS, Admin, Security, and Quick commands |
 | `!vps_create @member <ram_mb> <cores> [cpuset] <days>` | Create a VPS with an expiry (admin only) |
 | `!admin_add @member` | Grant bot admin access (main admin only) |
 | `!admin_remove @member` | Revoke bot admin access (main admin only) |
@@ -50,7 +50,7 @@ New VPS instances require an expiry duration in days. The number of days is the 
 
 Pinggy and Tailscale are installed/launched inside the selected container when their management action is used. Pinggy returns an SSH command; SSH access still requires a valid SSH credential configured for that VPS. Tailscale returns its device authentication link on first use, then shows the VPS's Tailscale SSH address after it is connected. These features require outbound internet access from the container.
 
-When online, the bot rotates its Discord **Watching** activity every 30 seconds with VPS-related messages and command hints.
+When online, the bot uses polished emoji-enhanced embeds and rotates its Discord activity every 20 seconds across **Watching**, **Playing**, and **Listening** statuses with VPS-related information and command hints. Running `!help` opens a dropdown menu for choosing All, VPS, Admin, Security, or Quick commands.
 
 Security monitoring is enabled by default for configured VM, RDP, and LLM process signatures. In `!security`, **Security: ON** enables monitoring, and a rule marked **ON** means matching activity is blocked; **OFF** means that rule allows it. The admin panel can enable the optional cryptocurrency-miner and port-scanner signatures. A matching process automatically stops and security-suspends the VPS while preserving its data and database record. It cannot be started, restarted, or reinstalled by anyone until the admin runs `!vps_unsuspend <name>`; unsuspending does not start it. Monitoring checks VPS processes concurrently every 0.25 seconds when checks finish in time and stops a matching container without a graceful wait. Detection is best-effort process-name matching, not a classifier for all illegal activity; names can be spoofed or falsely matched. Because this is process polling, the process can start before it is detected and stopped; this does not guarantee prevention before a VM boots. Run `!setsecurity` in the desired server text channel to receive security events.
 

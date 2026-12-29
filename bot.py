@@ -53,10 +53,11 @@ DEFAULT_SECURITY_RULES = {
     "port_scanners": False,
 }
 PRESENCE_MESSAGES = (
-    f"your VPS fleet • {PREFIX}vps_list",
-    f"VPS security • {PREFIX}security",
-    f"VPS control panel • {PREFIX}manage",
-    f"VPS commands • {PREFIX}help",
+    (discord.ActivityType.watching, f"your VPS fleet • {PREFIX}vps_list"),
+    (discord.ActivityType.watching, f"VPS security • {PREFIX}security"),
+    (discord.ActivityType.playing, f"VPS Control Panel • {PREFIX}manage"),
+    (discord.ActivityType.listening, f"VPS commands • {PREFIX}help"),
+    (discord.ActivityType.watching, f"{PREFIX}vps_status <name>"),
 )
 presence_message_index = 0
 
@@ -67,12 +68,39 @@ logging.basicConfig(
 logger = logging.getLogger("vpsbot")
 
 
+EMBED_EMOJIS = (
+    ("create", "🟢"),
+    ("success", "✅"),
+    ("sent", "📨"),
+    ("panel", "🧩"),
+    ("manage", "🛠️"),
+    ("security", "🛡️"),
+    ("admin", "👑"),
+    ("help", "❓"),
+    ("command", "⌨️"),
+    ("vps", "🖥️"),
+    ("status", "📊"),
+    ("renew", "🔄"),
+    ("reinstall", "♻️"),
+    ("access", "🔐"),
+    ("error", "❌"),
+    ("failed", "❌"),
+    ("denied", "🚫"),
+    ("invalid", "⚠️"),
+    ("missing", "⚠️"),
+    ("unavailable", "⚠️"),
+    ("cancel", "🚫"),
+)
+
+
 def make_embed(
     title: str,
     description: str,
     color: discord.Color = discord.Color.blurple(),
 ) -> discord.Embed:
-    return discord.Embed(title=title, description=description, color=color)
+    lowered = title.lower()
+    emoji = next((icon for keyword, icon in EMBED_EMOJIS if keyword in lowered), "✨")
+    return discord.Embed(title=f"{emoji} {title}", description=description, color=color)
 
 
 async def reply_embed(
@@ -85,28 +113,96 @@ async def reply_embed(
     return await ctx.reply(embed=make_embed(title, description, color), mention_author=False)
 
 
+HELP_CATEGORIES = {
+    "all": ("📚", "All commands"),
+    "vps": ("🖥️", "VPS management"),
+    "admin": ("👑", "Admin commands"),
+    "security": ("🛡️", "Security commands"),
+    "quick": ("⚡", "Quick actions"),
+}
+
+
+def help_category_for(command_name: str) -> str:
+    if command_name.startswith("admin_"):
+        return "admin"
+    if command_name in {"security", "setsecurity", "vps_unsuspend"}:
+        return "security"
+    if command_name.startswith("vps_") or command_name in {"manage", "vps_status"}:
+        return "vps"
+    return "quick"
+
+
+class HelpCategoryView(discord.ui.View):
+    def __init__(self, owner_id: int, prefix: str):
+        super().__init__(timeout=300)
+        self.owner_id = owner_id
+        self.prefix = prefix
+
+    @discord.ui.select(
+        placeholder="Choose a help category",
+        min_values=1,
+        max_values=1,
+        options=[
+            discord.SelectOption(label="All commands", value="all", emoji="📚", description="View every available command"),
+            discord.SelectOption(label="VPS management", value="vps", emoji="🖥️", description="Create, control, renew, and manage VPS"),
+            discord.SelectOption(label="Admin commands", value="admin", emoji="👑", description="Admin and member management"),
+            discord.SelectOption(label="Security commands", value="security", emoji="🛡️", description="Security rules and log settings"),
+            discord.SelectOption(label="Quick actions", value="quick", emoji="⚡", description="Status, help, and panel shortcuts"),
+        ],
+    )
+    async def category_select(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                embed=make_embed("Access denied", "This help menu belongs to another user.", discord.Color.red()),
+                ephemeral=True,
+            )
+            return
+
+        category = select.values[0]
+        embed = build_category_help_embed(interaction.client, self.prefix, category)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+
+def build_category_help_embed(bot_instance: discord.Client, prefix: str, category: str) -> discord.Embed:
+    commands_list = sorted(
+        (
+            command
+            for command in bot_instance.walk_commands()
+            if not command.hidden
+            and (category == "all" or help_category_for(command.qualified_name) == category)
+        ),
+        key=lambda command: command.qualified_name,
+    )
+    emoji, label = HELP_CATEGORIES[category]
+    embed = make_embed(
+        f"{label}",
+        f"**Prefix:** `{prefix}`\nChoose a command below for its full usage.",
+    )
+    if not commands_list:
+        embed.description += "\n\nNo commands are available in this category."
+        return embed
+    for command in commands_list:
+        usage = f"{prefix}{command.qualified_name}"
+        if command.signature:
+            usage += f" {command.signature}"
+        description = command.help or "No description available."
+        embed.add_field(name=f"`{usage}`", value=description, inline=False)
+    embed.set_footer(text=f"{emoji} {len(commands_list)} command(s) in this category")
+    return embed
+
+
 class EmbedHelpCommand(commands.HelpCommand):
     async def send_bot_help(self, mapping: dict) -> None:
-        available_commands = sorted(
-            (
-                command
-                for command in self.context.bot.walk_commands()
-                if not command.hidden
-            ),
-            key=lambda command: command.qualified_name,
-        )
+        prefix = self.context.clean_prefix
         embed = make_embed(
-            "VPS Bot Commands",
-            f"Prefix: `{self.context.clean_prefix}` • "
-            f"Use `{self.context.clean_prefix}help <command>` for command details.",
+            "VPS Bot Help Center",
+            f"**Prefix:** `{prefix}`\nUse the menu below to select a command category.",
         )
-        for command in available_commands:
-            usage = f"{self.context.clean_prefix}{command.qualified_name}"
-            if command.signature:
-                usage += f" {command.signature}"
-            description = command.help or "No description available."
-            embed.add_field(name=f"`{usage}`", value=description, inline=False)
-        await self.get_destination().send(embed=embed)
+        embed.add_field(name="🖥️ VPS", value="Create, control, renew, and monitor VPS instances.", inline=True)
+        embed.add_field(name="👑 Admin", value="Manage bot administrators and VPS access.", inline=True)
+        embed.add_field(name="🛡️ Security", value="Configure protection and security logs.", inline=True)
+        view = HelpCategoryView(self.context.author.id, prefix)
+        await self.get_destination().send(embed=embed, view=view)
 
     async def send_command_help(self, command: commands.Command) -> None:
         usage = f"{self.context.clean_prefix}{command.qualified_name}"
@@ -1278,17 +1374,14 @@ async def on_ready() -> None:
         rotate_presence.start()
 
 
-@tasks.loop(seconds=30)
+@tasks.loop(seconds=20)
 async def rotate_presence() -> None:
     global presence_message_index
-    message = PRESENCE_MESSAGES[presence_message_index]
+    activity_type, message = PRESENCE_MESSAGES[presence_message_index]
     presence_message_index = (presence_message_index + 1) % len(PRESENCE_MESSAGES)
     await bot.change_presence(
         status=discord.Status.online,
-        activity=discord.Activity(
-            type=discord.ActivityType.watching,
-            name=message,
-        ),
+        activity=discord.Activity(type=activity_type, name=message),
     )
 
 
